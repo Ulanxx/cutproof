@@ -1,0 +1,7 @@
+The local rendering, audio alignment and caption helpers in core/ include
+adaptations of the MIT-licensed CreatorDesk implementation.
+Copyright (c) 2026 CreatorDesk Contributors. See LICENSE.
+
+Runtime dependencies are installed separately by npm. The FFmpeg build
+selected by @ffmpeg-installer/ffmpeg has its own license and configuration.
+No media, fonts, generated speech, or FFmpeg binaries are bundled here.
