@@ -202,7 +202,16 @@ export async function readClip(file, available) {
     2 * limit + 131072,
   )
   check(pcm.length && pcm.length % 2 === 0, 'WAV 中没有可用的音频采样')
-  check(pcm.length <= 2 * available, '配音总时长超过选区，未裁切录音')
+  if (pcm.length > 2 * available)
+    throw Object.assign(Error('配音总时长超过选区，未裁切录音'), {
+      code: 'VOICE_OVERFLOW',
+      diagnostics: {
+        remainingSeconds: sec(available),
+        clipSecondsAtLeast: sec(pcm.length / 2),
+        shortenByAtLeastSeconds: sec(pcm.length / 2 - available),
+        next: 'Shorten or re-record this line. Measurement stops just beyond the remaining capacity.',
+      },
+    })
   return pcm
 }
 

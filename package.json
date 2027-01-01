@@ -1,20 +1,36 @@
 {
   "name": "@ulanxx/cutproof",
-  "version": "0.1.0-dev.0",
+  "version": "0.3.0-dev.1",
   "private": true,
   "type": "module",
-  "description": "Find and replace a scene in a local screen recording, then check the seams.",
-  "bin": { "cutproof": "./cli/cutproof.mjs" },
-  "exports": "./core/index.mjs",
-  "files": ["cli", "core", "web", "README.md", "NOTICE", "LICENSE"],
-  "engines": {"node": ">=22"},
+  "description": "Plan, apply and verify a local video patch via Node, CLI or MCP.",
+  "bin": {
+    "cutproof": "./cli/cutproof.mjs"
+  },
+  "exports": {
+    ".": "./core/index.mjs",
+    "./client": "./cli/client.mjs"
+  },
+  "files": [
+    "cli",
+    "core",
+    "web",
+    "README.md",
+    "NOTICE",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
     "start": "node cli/cutproof.mjs serve",
     "test": "node --test test/*.test.mjs"
   },
   "dependencies": {
     "@ffmpeg-installer/ffmpeg": "1.1.0",
+    "@modelcontextprotocol/sdk": "1.32.3",
     "@napi-rs/canvas": "0.1.80",
-    "busboy": "1.6.0"
+    "busboy": "1.6.0",
+    "zod": "4.6.7"
   }
 }

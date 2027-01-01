@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import ffmpeg from '@ffmpeg-installer/ffmpeg'
 import { serve } from '../cli/server.mjs'
+import { withCutproof } from '../cli/client.mjs'
 import { replaceScene } from '../core/index.mjs'
 
 const ff = (...args) => execFileSync(ffmpeg.path, ['-nostdin', '-v', 'error', ...args])
@@ -114,4 +115,61 @@ test('render from local WAV clips produces synchronized captions and respects ex
   assert.match(readFileSync(result.srt, 'utf8'), /Demo\.[\s\S]*Updated\./)
   assert(report.checks.at(-1).ok)
   await assert.rejects(replaceScene({ source, insert, out }), /already exists/)
+})
+
+test('MCP voice plan measures quiet margins, checks the mix before video and diagnoses overflow', async (t) => {
+  const { folder } = demo(t)
+  for (const duration of [1.2, 2.97]) {
+    ff(
+      '-f',
+      'lavfi',
+      '-i',
+      'sine=frequency=440:sample_rate=32000:duration=' + duration,
+      '-af',
+      "volume=0:enable='lt(t,0.04)+gt(t," + (duration - 0.04) + ")'",
+      join(folder, duration + '.wav'),
+    )
+  }
+  await withCutproof(folder, async (call) => {
+    const source = 'source.mp4'
+    const plan = 'shot'
+    const { voiceBudget: b } = await call('plan', {
+      source,
+      first: 48,
+      end: 120,
+      audio: 'voice',
+      out: plan,
+    })
+    assert.deepEqual(b, JSON.parse(readFileSync(join(folder, plan, 'voice-budget.json'))))
+    assert.equal(b.windowSeconds, 3)
+    assert.equal(b.spanMeasured, true)
+    assert(Math.abs(b.speechSpanSeconds - 2.6) < 0.06, JSON.stringify(b))
+    assert(b.targetSpokenSeconds < b.speechSpanSeconds)
+    const before = readdirSync(folder)
+    const short = { file: '1.2.wav', text: 'First.' }
+    const long = { file: '2.97.wav', text: 'Second.' }
+    const good = await call('check_voice', { source, plan, clips: [short, { ...short, text: 'Next.' }] })
+    assert(good.ready, JSON.stringify(good))
+    assert.equal(good.cues.length, 2)
+    const mismatch = await call('check_voice', { source, plan, clips: [long] })
+    assert.equal(mismatch.ready, false)
+    assert.match(mismatch.next.join(' '), /Shorten/)
+    assert(mismatch.deltaSeconds.entry + mismatch.deltaSeconds.exit < -0.1)
+    const clips = [short, long]
+    for (const [tool, extra] of [
+      ['check_voice', {}],
+      ['apply', { insert: 'insert.mp4', out: 'bad' }],
+    ]) {
+      await assert.rejects(call(tool, { source, plan, clips, ...extra }), (e) => {
+        const { code, diagnostics: d } = JSON.parse(e.message)
+        assert.equal(code, 'VOICE_OVERFLOW')
+        assert.equal(d.clipIndex, 1)
+        assert(d.shortenByAtLeastSeconds > 0)
+        assert(Math.abs(d.remainingSeconds - 1.8) < 0.01)
+        return true
+      })
+    }
+    await assert.rejects(call('check_voice', { source: 'insert.mp4', plan, clips }), /Source changed/)
+    assert.deepEqual(readdirSync(folder), before)
+  })
 })

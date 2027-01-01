@@ -77,7 +77,10 @@ export async function prepareVoice({ source, start, end, fps, clips, output }) {
   const recordings = []
   let available = budget
   for (const { text, file } of inputs) {
-    const pcm = await readClip(file, available)
+    const pcm = await readClip(file, available).catch((error) => {
+      if (error.diagnostics) error.diagnostics.clipIndex = recordings.length
+      throw error
+    })
     recordings.push({ text, pcm })
     available -= pcm.length / 2
   }

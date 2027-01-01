@@ -702,19 +702,7 @@ async function splice({
     if (voice) {
       await localFile(voice)
       args.push(...input(voice, 'wav'))
-      const i = Math.round(start * sampleRate),
-        j = Math.round(end * sampleRate)
-      const layout = audio && !audio.includes('mono') ? 'stereo' : 'mono'
-      const pcm =
-        'aresample=' + sampleRate + ':first_pts=0,aformat=sample_fmts=fltp:channel_layouts=' + layout
-      const original = audio ? '[0:a:0]' + pcm + ',apad' : 'anullsrc=r=' + sampleRate + ':cl=' + layout
-      // 按样本静音和延迟，避免音频包边界处残留原旁白。
-      filters.push(
-        `${original},atrim=end_sample=${Math.round(duration * sampleRate)},aeval='if(between(n,${i},${j - 1}),0,val(ch))':c=same[bed]`,
-        `[${stream}:a:0]${pcm},atrim=end_sample=${j - i},adelay=${i}S:all=1[dub]`,
-        '[bed][dub]amix=inputs=2:duration=first:normalize=0[sound]',
-      )
-      mapping.push('-map', '[sound]', '-c:a', 'aac', '-b:a', '192k')
+      mixVoice({ audio, start, end, duration, stream, filters, mapping })
     } else if (audio) {
       mapping.push('-map', '0:a:0', '-c:a', audio.startsWith('aac ') ? 'copy' : 'aac')
     }
@@ -767,4 +755,46 @@ async function splice({
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+}
+
+// Share the exact sample offsets, channel layout and AAC settings with preflight.
+function mixVoice({ audio, start, end, duration, stream, filters, mapping }) {
+  const i = Math.round(start * sampleRate),
+    j = Math.round(end * sampleRate)
+  const layout = audio && !audio.includes('mono') ? 'stereo' : 'mono'
+  const pcm =
+    'aresample=' + sampleRate + ':first_pts=0,aformat=sample_fmts=fltp:channel_layouts=' + layout
+  const original = audio ? '[0:a:0]' + pcm + ',apad' : 'anullsrc=r=' + sampleRate + ':cl=' + layout
+  // 按样本静音和延迟，避免音频包边界处残留原旁白。
+  filters.push(
+    `${original},atrim=end_sample=${Math.round(duration * sampleRate)},aeval='if(between(n,${i},${j - 1}),0,val(ch))':c=same[bed]`,
+    `[${stream}:a:0]${pcm},atrim=end_sample=${j - i},adelay=${i}S:all=1[dub]`,
+    '[bed][dub]amix=inputs=2:duration=first:normalize=0[sound]',
+  )
+  mapping.push('-map', '[sound]', '-c:a', 'aac', '-b:a', '192k')
+}
+export async function previewAudio({ source, voice, start, end, output }) {
+  const { audio, info } = await inspect(source)
+  requireThat(audio, 'Original voice track required.')
+  const filters = [],
+    mapping = []
+  mixVoice({ audio, start, end, duration: info.duration, stream: 1, filters, mapping })
+  await transcode(
+    [
+      ...input(source),
+      ...input(voice, 'wav'),
+      '-filter_complex',
+      filters.join(';'),
+      ...mapping,
+      '-map_metadata',
+      '-1',
+      '-map_chapters',
+      '-1',
+      '-t',
+      String(info.duration),
+      output,
+    ],
+    120000,
+    '无法预检音轨，请检查原片和 WAV',
+  )
 }

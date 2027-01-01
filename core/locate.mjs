@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process'
 import { closeSync, lstatSync, mkdtempSync, openSync, readSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
+import { media } from './common.mjs'
 import ffmpeg from '@ffmpeg-installer/ffmpeg'
 
 const maxSeconds = 600
@@ -192,6 +193,10 @@ function signature({ fd }, start, end) {
     mid[k] = s[s.length >> 1]
     stable[k] = s.at(-1) - s[0] < 12 ? 1 : 0
   }
+  return edgeMap(mid, stable)
+}
+
+function edgeMap(mid, stable) {
   const edges = []
   for (let y = 1; y < H - 1; y++)
     for (let x = 1; x < W - 1; x++) {
@@ -214,73 +219,125 @@ function compare(ref, scene) {
   return { matched: hits, score: round(hits / ref.edges.length) }
 }
 
-export function locate({ source, insert, ff = ffmpeg.path } = {}) {
-  checkInput(source)
-  checkInput(insert)
+// Decode and validate a single local stream without requiring a second video.
+export function scan(file, analyze, ff = ffmpeg.path) {
+  checkInput(file)
   const dir = mkdtempSync(join(tmpdir(), 'scene-match-'))
   try {
-    return analyzePair({
-      source,
-      insert,
-      ff,
-      cache: join(dir, 'frames.gray'),
-      deadline: Date.now() + timeout,
-    })
+    return video(file, ff, join(dir, 'frames.gray'), Date.now() + timeout, analyze)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
 }
-function analyzePair({ source, insert, ff, cache, deadline }) {
-  const replacement = video(insert, ff, cache, deadline, (clip) => ({
-    fps: clip.fps,
-    width: clip.width,
-    height: clip.height,
-    count: clip.n,
-    reference: signature(clip, 0, clip.n),
-  }))
+
+export function dimensions({ width, height, fps, n }) {
+  return { width, height, fps, total: n }
+}
+
+function still(file) {
+  const stat = lstatSync(file)
+  if (!stat.isFile() || stat.size > 16 * 1024 ** 2 || !/\.(png|jpe?g)$/i.test(file))
+    throw Error('Expected a local PNG or JPEG up to 16 MiB.')
+  const mid = media([
+    '-protocol_whitelist',
+    'file',
+    '-f',
+    'image2',
+    '-pattern_type',
+    'none',
+    '-max_pixels',
+    String(3840 * 2160),
+    '-i',
+    file,
+    '-vf',
+    'scale=160:90:flags=area,format=gray',
+    '-frames:v',
+    '1',
+    '-f',
+    'rawvideo',
+    'pipe:1',
+  ])
+  if (mid.length !== SIZE) fail('无法解码参考图。')
+  return edgeMap(mid, new Uint8Array(SIZE).fill(1))
+}
+
+export function locate({ source, insert, reference: image, ff = ffmpeg.path } = {}) {
+  checkInput(source)
+  const replacement = image
+    ? { reference: still(image) }
+    : scan(
+        insert,
+        (clip) => ({
+          fps: clip.fps,
+          width: clip.width,
+          height: clip.height,
+          count: clip.n,
+          reference: signature(clip, 0, clip.n),
+        }),
+        ff,
+      )
   const { reference, count } = replacement
   if (reference.edges.length < 50) fail('插片缺少足够的稳定图案，请手动选择镜头。')
-  return video(source, ff, cache, deadline, (src) => {
-    const { fps, width, height, n: total } = src
-    if (
-      Math.abs(fps - replacement.fps) > 1e-5 ||
-      width * replacement.height !== height * replacement.width
-    )
-      fail('原片和插片的帧率或宽高比不一致。')
-    const { found, delta } = cuts(src)
-    const scenes = found.slice(1).map((end, i) => {
-      if (Date.now() > deadline) fail(timedOut)
-      const first = found[i]
-      return {
-        first,
-        end,
-        frames: end - first,
-        entry: first ? round(delta[first]) : null,
-        exit: end === total ? null : round(delta[end]),
-        ...compare(reference, signature(src, first, end)),
+  return scan(
+    source,
+    (src) => {
+      const deadline = Date.now() + timeout
+      const { fps, width, height, n: total } = src
+      if (
+        !image &&
+        (Math.abs(fps - replacement.fps) > 1e-5 ||
+          width * replacement.height !== height * replacement.width)
+      )
+        fail('原片和插片的帧率或宽高比不一致。')
+      const { found, delta } = cuts(src)
+      const scenes = found.slice(1).map((end, i) => {
+        if (Date.now() > deadline) fail(timedOut)
+        const first = found[i]
+        return {
+          first,
+          end,
+          frames: end - first,
+          entry: first ? round(delta[first]) : null,
+          exit: end === total ? null : round(delta[end]),
+          ...compare(reference, signature(src, first, end)),
+        }
+      })
+      const candidates = scenes
+        .filter((s) => image || s.frames === count)
+        .sort((a, b) => b.score - a.score)
+      const evidence = {
+        method: image
+          ? 'still / hard cuts / stationary edges'
+          : 'CFR / adjacent visual cuts / equal duration / stationary edge patch match',
+        decoded: { source: total, insert: count },
+        thumbnail: [W, H],
+        sampleFramesPerShot: 9,
+        referenceEdges: reference.edges.length,
+        scenes,
+        candidates,
+        thresholds: { minimumMatches: 30, minimumScore: 0.1, minimumMargin: 0.035 },
       }
-    })
-    const candidates = scenes.filter((s) => s.frames === count).sort((a, b) => b.score - a.score)
-    const evidence = {
-      method: 'CFR / adjacent visual cuts / equal duration / stationary edge patch match',
-      decoded: { source: total, insert: count },
-      thumbnail: [W, H],
-      sampleFramesPerShot: 9,
-      referenceEdges: reference.edges.length,
-      scenes,
-      candidates,
-      thresholds: { minimumMatches: 30, minimumScore: 0.1, minimumMargin: 0.035 },
-    }
-    if (!candidates.length) fail('没有与插片等长的完整镜头。', evidence)
-    const [best, other] = candidates
-    const { minimumMatches, minimumScore, minimumMargin } = evidence.thresholds
-    const margin = other ? round(best.score - other.score) : null
-    evidence.margin = margin
-    if (best.matched < minimumMatches || best.score < minimumScore)
-      fail('等长镜头与插片的稳定图案不吻合。', evidence)
-    if (other && margin < minimumMargin) fail('多个等长镜头无法可靠区分，暂不自动替换。', evidence)
-    if (scenes.some((s) => s.score > best.score + minimumMargin))
-      fail('最相似的镜头与插片时长不吻合。', evidence)
-    return { first: best.first, end: best.end, count, fps, total, width, height, evidence }
-  })
+      if (!candidates.length) fail('没有与插片等长的完整镜头。', evidence)
+      const [best, other] = candidates
+      const { minimumMatches, minimumScore, minimumMargin } = evidence.thresholds
+      const margin = other ? round(best.score - other.score) : null
+      evidence.margin = margin
+      if (best.matched < minimumMatches || best.score < minimumScore)
+        fail('镜头与参考素材的稳定图案不吻合。', evidence)
+      if (other && margin < minimumMargin) fail('多个候选镜头无法可靠区分，暂不自动替换。', evidence)
+      if (scenes.some((s) => s.score > best.score + minimumMargin))
+        fail('最相似的镜头与插片时长不吻合。', evidence)
+      return {
+        first: best.first,
+        end: best.end,
+        count: best.frames,
+        fps,
+        total,
+        width,
+        height,
+        evidence,
+      }
+    },
+    ff,
+  )
 }
